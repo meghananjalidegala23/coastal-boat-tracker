@@ -1,0 +1,208 @@
+<!DOCTYPE html>
+<html lang="en">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <title>Coastal Boat Tracker — Real-Time AIS Marine Monitoring</title>
+    <meta
+      name="description"
+      content="Real-time coastal vessel tracking and automated AIS boat counting across coastal boundaries powered by Google Maps and live AIS telemetry."
+    />
+    <link rel="preconnect" href="https://fonts.googleapis.com" />
+    <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
+    <link
+      href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700&family=JetBrains+Mono:wght@400;500;600&display=swap"
+      rel="stylesheet"
+    />
+    <link rel="stylesheet" href="/styles.css" />
+  </head>
+  <body>
+    <div class="app-shell">
+      <!-- Top Navigation & Coastal Search Header -->
+      <header class="top-bar">
+        <div class="brand">
+          <div class="brand-mark" aria-hidden="true">
+            <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2">
+              <path d="M2 20c2-1.5 4-1.5 6 0s4 1.5 6 0 4-1.5 6 0" />
+              <path d="M4 16l2-7h12l2 7" />
+              <path d="M12 3v6" />
+              <path d="M9 5h6" />
+            </svg>
+          </div>
+          <div class="brand-text">
+            <h1>Coastal Boat Tracker</h1>
+            <p>Real-Time AIS Marine Monitoring</p>
+          </div>
+        </div>
+
+        <form id="search-form" class="search-bar" autocomplete="off">
+          <div class="search-input-wrap">
+            <svg class="search-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true">
+              <circle cx="11" cy="11" r="8" />
+              <path d="m21 21-4.3-4.3" />
+            </svg>
+            <input
+              id="area-search-input"
+              type="text"
+              placeholder="Search coastal area (e.g., Visakhapatnam, Bheemili, Kakinada, Chennai)..."
+              aria-label="Search coastal area"
+            />
+          </div>
+          <button id="search-submit-btn" type="submit" class="btn btn-primary">
+            Search Area
+          </button>
+        </form>
+
+        <div class="header-status">
+          <div id="stream-badge" class="status-pill status-connecting" role="status" aria-live="polite">
+            <span class="status-dot"></span>
+            <span id="stream-badge-text">Connecting…</span>
+          </div>
+        </div>
+      </header>
+
+      <!-- Quick Coastal Area Presets -->
+      <div class="preset-strip" aria-label="Quick coastal locations">
+        <span class="preset-label">Coastal Regions:</span>
+        <div class="preset-chips">
+          <button type="button" class="chip" data-query="Visakhapatnam, Andhra Pradesh, India">Visakhapatnam</button>
+          <button type="button" class="chip" data-query="Bheemunipatnam, Andhra Pradesh, India">Bheemili</button>
+          <button type="button" class="chip" data-query="Kakinada, Andhra Pradesh, India">Kakinada</button>
+          <button type="button" class="chip" data-query="Chennai Port, Tamil Nadu, India">Chennai</button>
+          <button type="button" class="chip" data-query="Kochi Port, Kerala, India">Kochi</button>
+          <button type="button" class="chip" data-query="Mumbai Harbour, Maharashtra, India">Mumbai</button>
+        </div>
+      </div>
+
+      <!-- Main Workspace: Map + Dashboard Panel -->
+      <main class="workspace">
+        <!-- Map Container -->
+        <section class="map-section" aria-label="Interactive coastal vessel map">
+          <div id="map" class="map-canvas"></div>
+
+          <!-- Floating Boundary Mode Toolbar -->
+          <div class="map-toolbar" role="toolbar" aria-label="Boundary selection controls">
+            <div class="toolbar-group">
+              <button type="button" class="tool-btn active" data-mode="auto" title="Use geocoded coastal boundary">
+                Auto Area
+              </button>
+              <button type="button" class="tool-btn" data-mode="circle" title="Count boats inside a coastal radius">
+                Circle Radius
+              </button>
+              <button type="button" class="tool-btn" data-mode="bbox" title="Adjust rectangular coastal boundary">
+                Box Area
+              </button>
+              <button type="button" class="tool-btn" data-mode="polygon" title="Draw custom coastal polygon">
+                Draw Polygon
+              </button>
+            </div>
+
+            <div id="circle-controls" class="toolbar-sub hidden">
+              <label for="radius-slider">Radius: <strong id="radius-value">20 km</strong></label>
+              <input id="radius-slider" type="range" min="5" max="100" step="5" value="20" />
+            </div>
+
+            <div id="bbox-controls" class="toolbar-sub hidden">
+              <button type="button" id="fit-view-btn" class="btn-mini">Use Current Map View</button>
+            </div>
+
+            <div id="polygon-controls" class="toolbar-sub hidden">
+              <span id="polygon-hint">Click map to add coastal boundary points (min 3).</span>
+              <button type="button" id="finish-polygon-btn" class="btn-mini btn-mini-primary" disabled>Apply Polygon</button>
+              <button type="button" id="clear-polygon-btn" class="btn-mini">Reset</button>
+            </div>
+          </div>
+
+          <!-- Loading Indicator -->
+          <div id="map-loading" class="map-overlay hidden" role="status" aria-live="polite">
+            <div class="spinner"></div>
+            <span id="map-loading-text">Locating coastal area…</span>
+          </div>
+
+          <!-- Unavailable / Error Banner -->
+          <div id="map-alert" class="map-alert hidden" role="alert">
+            <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true">
+              <path d="M10.29 3.86 1.82 18a2 2 0 0 0 1.71 3h16.94a2 2 0 0 0 1.71-3L13.71 3.86a2 2 0 0 0-3.42 0z" />
+              <line x1="12" y1="9" x2="12" y2="13" />
+              <line x1="12" y1="17" x2="12.01" y2="17" />
+            </svg>
+            <span id="map-alert-text"></span>
+          </div>
+        </section>
+
+        <!-- Marine Monitoring Dashboard Panel -->
+        <aside class="dashboard-panel" aria-label="Boat detection dashboard">
+          <!-- Hero Count Card -->
+          <section class="count-card">
+            <div class="count-card-top">
+              <span class="eyebrow">Live Boundary Telemetry</span>
+              <span id="ws-indicator" class="ws-chip">Live Sync</span>
+            </div>
+
+            <div id="count-display-live">
+              <div class="count-headline">
+                Boats Currently Detected: <span id="detected-count" class="count-number">0</span>
+              </div>
+            </div>
+
+            <div id="count-display-unavailable" class="unavailable-box hidden">
+              <div class="unavailable-title">Live vessel data unavailable</div>
+              <p id="unavailable-reason" class="unavailable-sub">
+                Unable to reach live AIS stream. Fake counts are never displayed.
+              </p>
+            </div>
+          </section>
+
+          <!-- Selected Area Metadata -->
+          <section class="meta-grid">
+            <div class="meta-item meta-item-full">
+              <span class="meta-label">Selected Coastal Area</span>
+              <strong id="selected-area-name" class="meta-value">Visakhapatnam Coast, India</strong>
+            </div>
+            <div class="meta-item">
+              <span class="meta-label">Boundary Mode</span>
+              <strong id="boundary-summary" class="meta-value">Auto Coastal Bounds</strong>
+            </div>
+            <div class="meta-item">
+              <span class="meta-label">Valid Position Reports</span>
+              <strong id="valid-reports-count" class="meta-value">0 in area / 0 active</strong>
+            </div>
+            <div class="meta-item meta-item-full">
+              <span class="meta-label">Last Updated</span>
+              <strong id="last-updated-time" class="meta-value mono">—</strong>
+            </div>
+          </section>
+
+          <!-- Detected Vessels List -->
+          <section class="vessels-section">
+            <div class="section-header">
+              <h2>Detected Vessels</h2>
+              <span id="vessel-list-badge" class="badge">0</span>
+            </div>
+            <div id="vessel-list" class="vessel-list">
+              <div class="empty-state">
+                Waiting for live AIS position reports inside the selected boundary…
+              </div>
+            </div>
+          </section>
+
+          <!-- Data Source & Accuracy Limitations -->
+          <section class="disclaimer-card">
+            <h3>Data Source &amp; Limitations</h3>
+            <p id="data-source-text">
+              <strong>Source:</strong> AISstream.io real-time AIS WebSocket feed.
+            </p>
+            <p id="limitations-text">
+              AIS-based tracking only detects vessels actively transmitting AIS signals within
+              coverage of the selected AIS provider. Smaller artisanal or fishing boats without AIS
+              transponders will not appear in this count.
+            </p>
+          </section>
+        </aside>
+      </main>
+    </div>
+
+    <script src="/config.js"></script>
+    <script src="/app.js"></script>
+  </body>
+</html>
