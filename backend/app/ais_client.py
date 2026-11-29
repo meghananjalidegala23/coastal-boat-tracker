@@ -1,154 +1,272 @@
+"""Real-time AISstream.io WebSocket client, message parser, and reconnect loop."""
+
 from __future__ import annotations
 
 import asyncio
 import json
 import logging
 import random
+import re
 from datetime import datetime, timezone
 from typing import Any, Optional
 
 import websockets
+from websockets.exceptions import WebSocketException
 
 from .config import Settings
-from .models import StreamStatus
-from .store import VesselStore
-
-try:
-    from .parser import parse_aisstream_envelope as _external_parse_aisstream_envelope
-except ImportError:
-    _external_parse_aisstream_envelope = None
+from .geo import is_valid_coordinate
+from .models import StreamStatus, VesselReport
+from .vessel_store import VesselStore
 
 logger = logging.getLogger(__name__)
 
+# Default watch box: Bay of Bengal / Indian East Coast (Visakhapatnam to Chennai)
+DEFAULT_COASTAL_BOX = [[11.0, 78.5], [20.5, 86.5]]
 
-def _fallback_parse_aisstream_envelope(
-    envelope: dict[str, Any],
-) -> tuple[Optional[dict[str, Any]], Optional[dict[str, Any]], Optional[str]]:
-    if "error" in envelope and envelope["error"]:
-        return None, None, str(envelope["error"])
+POSITION_MESSAGE_TYPES = {
+    "PositionReport",
+    "StandardClassBPositionReport",
+    "ExtendedClassBPositionReport",
+}
 
-    message_type = envelope.get("MessageType") or envelope.get("message_type")
-    meta = envelope.get("MetaData") or envelope.get("metadata") or {}
-    message = envelope.get("Message") or envelope.get("message") or {}
+SUBSCRIBED_MESSAGE_TYPES = [
+    "PositionReport",
+    "StandardClassBPositionReport",
+    "ExtendedClassBPositionReport",
+    "ShipStaticData",
+]
 
-    if not isinstance(meta, dict):
-        meta = {}
-    if not isinstance(message, dict):
-        message = {}
+_AIS_TS_RE = re.compile(
+    r"^(\d{4}-\d{2}-\d{2})[ T](\d{2}:\d{2}:\d{2})(?:\.(\d+))?\s*([+-]\d{4})?(?:\s*UTC)?$"
+)
 
-    mmsi = meta.get("MMSI") or meta.get("mmsi")
-    if mmsi is None and isinstance(message, dict):
-        for payload in message.values():
-            if isinstance(payload, dict) and payload.get("UserID") is not None:
-                mmsi = payload.get("UserID")
-                break
 
-    if mmsi is None:
-        return None, None, None
+def parse_ais_timestamp(raw: Optional[str], fallback: Optional[datetime] = None) -> datetime:
+    """Parse AISstream MetaData.time_utc string into a UTC datetime."""
+    default_dt = fallback or datetime.now(timezone.utc)
+    if not raw or not isinstance(raw, str):
+        return default_dt
 
-    mmsi_str = str(mmsi).strip()
-    ship_name = (meta.get("ShipName") or meta.get("ship_name") or "").strip() or None
+    cleaned = raw.strip()
+    match = _AIS_TS_RE.match(cleaned)
+    if match:
+        date_part, time_part, frac_part, tz_part = match.groups()
+        micro = (frac_part or "")[:6].ljust(6, "0") if frac_part else "000000"
+        tz_iso = "+00:00"
+        if tz_part and len(tz_part) == 5:
+            tz_iso = f"{tz_part[:3]}:{tz_part[3:]}"
+        try:
+            dt = datetime.fromisoformat(f"{date_part}T{time_part}.{micro}{tz_iso}")
+            return dt.astimezone(timezone.utc)
+        except ValueError:
+            return default_dt
 
-    report: Optional[dict[str, Any]] = None
-    static: Optional[dict[str, Any]] = None
+    try:
+        iso_str = cleaned.replace("Z", "+00:00")
+        dt = datetime.fromisoformat(iso_str)
+        if dt.tzinfo is None:
+            dt = dt.replace(tzinfo=timezone.utc)
+        return dt.astimezone(timezone.utc)
+    except ValueError:
+        return default_dt
 
-    pos_payload: Optional[dict[str, Any]] = None
-    for key in (
-        "PositionReport",
-        "StandardClassBPositionReport",
-        "ExtendedClassBPositionReport",
-    ):
-        if isinstance(message.get(key), dict):
-            pos_payload = message[key]
-            break
 
-    if pos_payload is not None:
-        lat = pos_payload.get("Latitude", meta.get("latitude", meta.get("Lat")))
-        lon = pos_payload.get("Longitude", meta.get("longitude", meta.get("Lng")))
-        if lat is not None and lon is not None:
-            report = {
-                "mmsi": mmsi_str,
-                "ship_name": ship_name,
-                "latitude": float(lat),
-                "longitude": float(lon),
-                "sog": pos_payload.get("Sog"),
-                "cog": pos_payload.get("Cog"),
-                "heading": pos_payload.get("TrueHeading"),
-                "nav_status": pos_payload.get("NavigationalStatus"),
-                "message_type": message_type,
-                "timestamp_utc": meta.get("time_utc"),
-            }
+def clean_ais_string(value: Any) -> Optional[str]:
+    """Strip AIS '@' padding and whitespace; return None if empty."""
+    if not isinstance(value, str):
+        return None
+    cleaned = value.replace("@", "").strip()
+    return cleaned or None
 
-    static_payload = message.get("ShipStaticData")
-    if isinstance(static_payload, dict):
-        raw_name = (static_payload.get("Name") or ship_name or "").strip() or None
-        raw_dest = (static_payload.get("Destination") or "").strip() or None
-        static = {
-            "mmsi": mmsi_str,
-            "ship_name": raw_name,
-            "ship_type": static_payload.get("Type"),
-            "destination": raw_dest,
-        }
-    elif ship_name is not None:
-        static = {
-            "mmsi": mmsi_str,
-            "ship_name": ship_name,
-            "ship_type": None,
-            "destination": None,
-        }
 
-    return report, static, None
+def sanitize_sog(value: Any) -> Optional[float]:
+    """Validate AIS Speed Over Ground in knots (102.3 = unavailable)."""
+    if not isinstance(value, (int, float)):
+        return None
+    val = float(value)
+    if val < 0.0 or val >= 102.3:
+        return None
+    return round(val, 1)
+
+
+def sanitize_cog(value: Any) -> Optional[float]:
+    """Validate AIS Course Over Ground in degrees (360.0 = unavailable)."""
+    if not isinstance(value, (int, float)):
+        return None
+    val = float(value)
+    if val < 0.0 or val >= 360.0:
+        return None
+    return round(val, 1)
+
+
+def sanitize_heading(value: Any) -> Optional[int]:
+    """Validate AIS TrueHeading in degrees (511 = unavailable)."""
+    if not isinstance(value, (int, float)):
+        return None
+    val = int(value)
+    if val < 0 or val > 359:
+        return None
+    return val
+
+
+def extract_mmsi(meta: dict[str, Any], body: dict[str, Any]) -> Optional[str]:
+    """Extract normalized MMSI string from AISstream MetaData or Message body."""
+    raw = meta.get("MMSI_String") or meta.get("MMSI") or body.get("UserID")
+    if raw is None:
+        return None
+    mmsi = str(raw).strip()
+    if not mmsi.isdigit() or len(mmsi) < 7 or mmsi == "0":
+        return None
+    return mmsi
 
 
 def parse_aisstream_envelope(
     envelope: dict[str, Any],
-) -> tuple[Optional[dict[str, Any]], Optional[dict[str, Any]], Optional[str]]:
-    if _external_parse_aisstream_envelope is not None:
-        return _external_parse_aisstream_envelope(envelope)
-    return _fallback_parse_aisstream_envelope(envelope)
+    now: Optional[datetime] = None,
+) -> tuple[Optional[VesselReport], Optional[dict[str, Any]], Optional[str]]:
+    """Parse an AISstream JSON message envelope.
+
+    Returns (vessel_report, static_info, error_message).
+    """
+    if "error" in envelope or "Error" in envelope:
+        err = str(envelope.get("error") or envelope.get("Error"))
+        return None, None, err
+
+    msg_type = envelope.get("MessageType")
+    if not isinstance(msg_type, str):
+        return None, None, None
+
+    meta = envelope.get("MetaData") or {}
+    message_wrapper = envelope.get("Message") or {}
+    body = message_wrapper.get(msg_type)
+    if not isinstance(body, dict):
+        return None, None, None
+
+    mmsi = extract_mmsi(meta, body)
+    if not mmsi:
+        return None, None, None
+
+    current_time = now or datetime.now(timezone.utc)
+    ship_name = clean_ais_string(meta.get("ShipName")) or clean_ais_string(body.get("Name"))
+
+    if msg_type == "ShipStaticData":
+        static = {
+            "mmsi": mmsi,
+            "ship_name": ship_name,
+            "ship_type": body.get("Type") if isinstance(body.get("Type"), int) else None,
+            "destination": clean_ais_string(body.get("Destination")),
+        }
+        return None, static, None
+
+    if msg_type not in POSITION_MESSAGE_TYPES:
+        return None, None, None
+
+    lat = body.get("Latitude")
+    if lat is None:
+        lat = meta.get("latitude")
+    lon = body.get("Longitude")
+    if lon is None:
+        lon = meta.get("longitude")
+
+    try:
+        lat_f = float(lat) if lat is not None else None
+        lon_f = float(lon) if lon is not None else None
+    except (TypeError, ValueError):
+        return None, None, None
+
+    if not is_valid_coordinate(lat_f, lon_f):
+        return None, None, None
+
+    last_pos_utc = parse_ais_timestamp(meta.get("time_utc"), fallback=current_time)
+
+    report = VesselReport(
+        mmsi=mmsi,
+        ship_name=ship_name,
+        latitude=lat_f,  # type: ignore[arg-type]
+        longitude=lon_f,  # type: ignore[arg-type]
+        sog=sanitize_sog(body.get("Sog")),
+        cog=sanitize_cog(body.get("Cog")),
+        true_heading=sanitize_heading(body.get("TrueHeading")),
+        nav_status=(
+            int(body["NavigationalStatus"])
+            if isinstance(body.get("NavigationalStatus"), int)
+            else None
+        ),
+        ship_type=body.get("Type") if isinstance(body.get("Type"), int) else None,
+        destination=None,
+        message_type=msg_type,
+        last_position_utc=last_pos_utc,
+        updated_at=current_time,
+    )
+    return report, None, None
 
 
 class AISStreamClient:
+    """Maintains a resilient WebSocket stream to AISstream.io."""
+
     def __init__(self, settings: Settings, store: VesselStore) -> None:
         self._settings = settings
         self._store = store
         self._stop_event = asyncio.Event()
         self._resubscribe_event = asyncio.Event()
         self._task: Optional[asyncio.Task[None]] = None
+        self._flush_task: Optional[asyncio.Task[None]] = None
+        self._store.set_boxes_changed_callback(self.request_resubscribe)
+
+    def request_resubscribe(self) -> None:
+        """Signal the stream loop to update subscription bounding boxes."""
+        if self._settings.aisstream_subscription_mode == "dynamic":
+            self._resubscribe_event.set()
 
     async def start(self) -> None:
-        if self._task is not None and not self._task.done():
-            return
         self._stop_event.clear()
-        self._task = asyncio.create_task(self._run_loop(), name="aisstream-client")
+        self._flush_task = asyncio.create_task(self._periodic_flush_loop())
+
+        if not self._settings.aisstream_api_key.strip():
+            self._store.set_stream_status(
+                StreamStatus(
+                    state="unavailable",
+                    available=False,
+                    message="Live vessel data unavailable: AISstream API key is not configured on the server.",
+                )
+            )
+            logger.warning("AISSTREAM_API_KEY is empty; live stream disabled")
+            return
+
+        self._task = asyncio.create_task(self._run_loop())
 
     async def stop(self) -> None:
         self._stop_event.set()
-        if self._task is not None:
-            self._task.cancel()
-            try:
-                await self._task
-            except asyncio.CancelledError:
-                pass
-            self._task = None
-
-    def request_resubscribe(self) -> None:
         self._resubscribe_event.set()
+        for task in (self._task, self._flush_task):
+            if task is not None:
+                task.cancel()
+                try:
+                    await task
+                except asyncio.CancelledError:
+                    pass
+        await asyncio.to_thread(self._store.flush_to_db)
+
+    async def _periodic_flush_loop(self) -> None:
+        while not self._stop_event.is_set():
+            try:
+                await asyncio.sleep(2.0)
+                await asyncio.to_thread(self._store.flush_to_db)
+            except asyncio.CancelledError:
+                break
+            except Exception as exc:
+                logger.exception("Error flushing vessels to database: %s", exc)
 
     def _build_subscription_payload(self) -> dict[str, Any]:
-        bounding_boxes = self._store.get_bounding_boxes()
-        if not bounding_boxes:
-            bounding_boxes = [[[-90.0, -180.0], [90.0, 180.0]]]
+        if self._settings.aisstream_subscription_mode == "global":
+            boxes = [[[-90.0, -180.0], [90.0, 180.0]]]
+        else:
+            boxes = self._store.get_subscription_boxes(DEFAULT_COASTAL_BOX)
 
         return {
-            "APIKey": self._settings.aisstream_api_key,
-            "BoundingBoxes": bounding_boxes,
-            "FilterMessageTypes": [
-                "PositionReport",
-                "ShipStaticData",
-                "StandardClassBPositionReport",
-                "ExtendedClassBPositionReport",
-            ],
+            "APIKey": self._settings.aisstream_api_key.strip(),
+            "BoundingBoxes": boxes,
+            "FilterMessageTypes": SUBSCRIBED_MESSAGE_TYPES,
         }
 
     async def _run_loop(self) -> None:
@@ -159,15 +277,10 @@ class AISStreamClient:
 
         while not self._stop_event.is_set():
             self._resubscribe_event.clear()
-
-            connected_at: Optional[float] = None
-            resubscribe = False
-            upstream_error: Optional[str] = None
             rate_limited_or_timeout = False
-
             self._store.set_stream_status(
                 StreamStatus(
-                    state="connecting",
+                    state="connecting" if backoff == base_backoff else "reconnecting",
                     available=False,
                     message="Connecting to live AISstream vessel feed...",
                     last_message_utc=last_message_utc,
@@ -183,48 +296,33 @@ class AISStreamClient:
                     close_timeout=5,
                     max_size=2**22,
                 ) as ws:
-                    connected_at = asyncio.get_running_loop().time()
-
-                    payload = self._build_subscription_payload()
-                    await ws.send(json.dumps(payload))
-
+                    sub_payload = self._build_subscription_payload()
+                    await ws.send(json.dumps(sub_payload))
                     logger.info(
-                        "AISstream WebSocket connected; subscription sent "
-                        "(mode=%s, boxes=%d)",
+                        "Subscribed to AISstream (%s mode, %d bounding boxes)",
                         self._settings.aisstream_subscription_mode,
-                        len(payload["BoundingBoxes"]),
+                        len(sub_payload["BoundingBoxes"]),
                     )
-
+                    backoff = base_backoff
                     self._store.set_stream_status(
                         StreamStatus(
-                            state="connecting",
-                            available=False,
-                            message=(
-                                "AISstream connected; waiting for vessel "
-                                "position reports..."
-                            ),
+                            state="live",
+                            available=True,
+                            message="Connected to AISstream.io real-time feed.",
                             last_message_utc=last_message_utc,
                         )
                     )
 
                     while not self._stop_event.is_set():
                         if self._resubscribe_event.is_set():
+                            # Debounce rapid map pan/search updates
                             await asyncio.sleep(2.0)
                             self._resubscribe_event.clear()
-
-                            logger.info(
-                                "Watched areas changed; reconnecting "
-                                "to refresh AIS subscription"
-                            )
-
-                            resubscribe = True
+                            logger.info("Watched coastal areas changed; refreshing AISstream subscription")
                             break
 
                         try:
-                            raw_msg = await asyncio.wait_for(
-                                ws.recv(),
-                                timeout=15.0,
-                            )
+                            raw_msg = await asyncio.wait_for(ws.recv(), timeout=1.0)
                         except asyncio.TimeoutError:
                             continue
 
@@ -234,40 +332,26 @@ class AISStreamClient:
                         try:
                             envelope = json.loads(raw_msg)
                         except json.JSONDecodeError:
-                            logger.warning(
-                                "Ignoring invalid JSON received from AISstream"
-                            )
-                            continue
-
-                        if not isinstance(envelope, dict):
                             continue
 
                         report, static, err = parse_aisstream_envelope(envelope)
-
                         if err:
-                            upstream_error = err
-                            logger.error(
-                                "AISstream returned an error frame: %s",
-                                err,
-                            )
-
+                            logger.error("AISstream upstream error: %s", err)
                             self._store.set_stream_status(
                                 StreamStatus(
                                     state="unavailable",
                                     available=False,
-                                    message=(
-                                        "AISstream rejected the subscription: "
-                                        f"{err}"
-                                    ),
+                                    message=f"Live vessel data unavailable: {err}",
                                     last_message_utc=last_message_utc,
                                 )
                             )
-
-                            await ws.close()
+                            backoff = max(backoff, 20.0)
+                            delay = min(backoff + random.uniform(0.5, 2.5), max_backoff)
+                            backoff = min(backoff * 2.0, max_backoff)
+                            await asyncio.sleep(delay)
                             break
 
                         now_utc = datetime.now(timezone.utc)
-
                         if static is not None:
                             self._store.update_static_info(
                                 mmsi=static["mmsi"],
@@ -275,76 +359,50 @@ class AISStreamClient:
                                 ship_type=static.get("ship_type"),
                                 destination=static.get("destination"),
                             )
-
                         if report is not None:
                             if self._store.upsert_vessel(report):
                                 last_message_utc = now_utc
-
                                 self._store.set_stream_status(
                                     StreamStatus(
                                         state="live",
                                         available=True,
-                                        message=(
-                                            "Receiving live vessel "
-                                            "positions from AISstream."
-                                        ),
+                                        message="Connected to AISstream.io real-time feed.",
                                         last_message_utc=last_message_utc,
                                     )
                                 )
 
             except asyncio.CancelledError:
                 break
-
-            except Exception as exc:
+            except (WebSocketException, OSError, asyncio.TimeoutError) as exc:
                 exc_text = str(exc).lower()
                 if "429" in exc_text or "handshake" in exc_text or "timeout" in exc_text:
                     rate_limited_or_timeout = True
-
-                logger.warning(
-                    "AISstream connection failed (%s): %s",
-                    type(exc).__name__,
-                    exc,
-                )
-
+                logger.warning("AISstream connection lost: %s", exc)
                 self._store.set_stream_status(
                     StreamStatus(
                         state="unavailable",
                         available=False,
-                        message=(
-                            "AISstream connection lost: "
-                            f"{type(exc).__name__}: {exc}"
-                        ),
+                        message="Live vessel data unavailable: upstream AIS stream disconnected. Reconnecting...",
                         last_message_utc=last_message_utc,
                     )
                 )
-
-            if self._stop_event.is_set():
-                break
-
-            if resubscribe:
-                continue
-
-            if connected_at is not None and not rate_limited_or_timeout:
-                uptime = asyncio.get_running_loop().time() - connected_at
-                if uptime >= 60:
-                    backoff = base_backoff
-
-            if rate_limited_or_timeout:
-                backoff = max(backoff, 20.0)
-
-            jitter = random.uniform(0.5, 2.5)
-            delay = min(backoff + jitter, max_backoff)
-            backoff = min(backoff * 2.0, max_backoff)
-
-            if upstream_error:
-                logger.warning(
-                    "AISstream subscription error; retrying in %.1f seconds",
-                    delay,
+                if not self._stop_event.is_set():
+                    if rate_limited_or_timeout:
+                        backoff = max(backoff, 20.0)
+                    delay = min(backoff + random.uniform(0.5, 2.5), max_backoff)
+                    backoff = min(backoff * 2.0, max_backoff)
+                    await asyncio.sleep(delay)
+            except Exception as exc:
+                logger.exception("Unexpected error in AISstream loop: %s", exc)
+                self._store.set_stream_status(
+                    StreamStatus(
+                        state="unavailable",
+                        available=False,
+                        message="Live vessel data unavailable due to stream error.",
+                        last_message_utc=last_message_utc,
+                    )
                 )
-            else:
-                logger.info(
-                    "AISstream reconnecting in %.1f seconds",
-                    delay,
-                )
-
-            await asyncio.sleep(delay)
+                if not self._stop_event.is_set():
+                    delay = min(backoff + random.uniform(0.5, 2.5), max_backoff)
+                    backoff = min(backoff * 2.0, max_backoff)
+                    await asyncio.sleep(delay)
