@@ -3,6 +3,7 @@ from __future__ import annotations
 import asyncio
 import json
 import logging
+import random
 from datetime import datetime, timezone
 from typing import Any, Optional
 
@@ -10,10 +11,101 @@ import websockets
 
 from .config import Settings
 from .models import StreamStatus
-from .parser import parse_aisstream_envelope
 from .store import VesselStore
 
+try:
+    from .parser import parse_aisstream_envelope as _external_parse_aisstream_envelope
+except ImportError:
+    _external_parse_aisstream_envelope = None
+
 logger = logging.getLogger(__name__)
+
+
+def _fallback_parse_aisstream_envelope(
+    envelope: dict[str, Any],
+) -> tuple[Optional[dict[str, Any]], Optional[dict[str, Any]], Optional[str]]:
+    if "error" in envelope and envelope["error"]:
+        return None, None, str(envelope["error"])
+
+    message_type = envelope.get("MessageType") or envelope.get("message_type")
+    meta = envelope.get("MetaData") or envelope.get("metadata") or {}
+    message = envelope.get("Message") or envelope.get("message") or {}
+
+    if not isinstance(meta, dict):
+        meta = {}
+    if not isinstance(message, dict):
+        message = {}
+
+    mmsi = meta.get("MMSI") or meta.get("mmsi")
+    if mmsi is None and isinstance(message, dict):
+        for payload in message.values():
+            if isinstance(payload, dict) and payload.get("UserID") is not None:
+                mmsi = payload.get("UserID")
+                break
+
+    if mmsi is None:
+        return None, None, None
+
+    mmsi_str = str(mmsi).strip()
+    ship_name = (meta.get("ShipName") or meta.get("ship_name") or "").strip() or None
+
+    report: Optional[dict[str, Any]] = None
+    static: Optional[dict[str, Any]] = None
+
+    pos_payload: Optional[dict[str, Any]] = None
+    for key in (
+        "PositionReport",
+        "StandardClassBPositionReport",
+        "ExtendedClassBPositionReport",
+    ):
+        if isinstance(message.get(key), dict):
+            pos_payload = message[key]
+            break
+
+    if pos_payload is not None:
+        lat = pos_payload.get("Latitude", meta.get("latitude", meta.get("Lat")))
+        lon = pos_payload.get("Longitude", meta.get("longitude", meta.get("Lng")))
+        if lat is not None and lon is not None:
+            report = {
+                "mmsi": mmsi_str,
+                "ship_name": ship_name,
+                "latitude": float(lat),
+                "longitude": float(lon),
+                "sog": pos_payload.get("Sog"),
+                "cog": pos_payload.get("Cog"),
+                "heading": pos_payload.get("TrueHeading"),
+                "nav_status": pos_payload.get("NavigationalStatus"),
+                "message_type": message_type,
+                "timestamp_utc": meta.get("time_utc"),
+            }
+
+    static_payload = message.get("ShipStaticData")
+    if isinstance(static_payload, dict):
+        raw_name = (static_payload.get("Name") or ship_name or "").strip() or None
+        raw_dest = (static_payload.get("Destination") or "").strip() or None
+        static = {
+            "mmsi": mmsi_str,
+            "ship_name": raw_name,
+            "ship_type": static_payload.get("Type"),
+            "destination": raw_dest,
+        }
+    elif ship_name is not None:
+        static = {
+            "mmsi": mmsi_str,
+            "ship_name": ship_name,
+            "ship_type": None,
+            "destination": None,
+        }
+
+    return report, static, None
+
+
+def parse_aisstream_envelope(
+    envelope: dict[str, Any],
+) -> tuple[Optional[dict[str, Any]], Optional[dict[str, Any]], Optional[str]]:
+    if _external_parse_aisstream_envelope is not None:
+        return _external_parse_aisstream_envelope(envelope)
+    return _fallback_parse_aisstream_envelope(envelope)
 
 
 class AISStreamClient:
@@ -60,16 +152,18 @@ class AISStreamClient:
         }
 
     async def _run_loop(self) -> None:
-        backoff = 2.0
-        max_backoff = 60.0
+        base_backoff = 5.0
+        backoff = base_backoff
+        max_backoff = 120.0
         last_message_utc: Optional[datetime] = None
 
         while not self._stop_event.is_set():
             self._resubscribe_event.clear()
 
-            connected_at = None
+            connected_at: Optional[float] = None
             resubscribe = False
-            upstream_error = None
+            upstream_error: Optional[str] = None
+            rate_limited_or_timeout = False
 
             self._store.set_stream_status(
                 StreamStatus(
@@ -83,7 +177,7 @@ class AISStreamClient:
             try:
                 async with websockets.connect(
                     self._settings.aisstream_ws_url,
-                    open_timeout=15,
+                    open_timeout=20,
                     ping_interval=20,
                     ping_timeout=20,
                     close_timeout=5,
@@ -92,7 +186,6 @@ class AISStreamClient:
                     connected_at = asyncio.get_running_loop().time()
 
                     payload = self._build_subscription_payload()
-
                     await ws.send(json.dumps(payload))
 
                     logger.info(
@@ -116,7 +209,7 @@ class AISStreamClient:
 
                     while not self._stop_event.is_set():
                         if self._resubscribe_event.is_set():
-                            await asyncio.sleep(0.6)
+                            await asyncio.sleep(2.0)
                             self._resubscribe_event.clear()
 
                             logger.info(
@@ -133,16 +226,10 @@ class AISStreamClient:
                                 timeout=15.0,
                             )
                         except asyncio.TimeoutError:
-                            # AIS can be quiet when few vessels are nearby.
-                            # Keep the connection alive and let websocket
-                            # ping/pong detect a dead connection.
                             continue
 
                         if isinstance(raw_msg, bytes):
-                            raw_msg = raw_msg.decode(
-                                "utf-8",
-                                errors="replace",
-                            )
+                            raw_msg = raw_msg.decode("utf-8", errors="replace")
 
                         try:
                             envelope = json.loads(raw_msg)
@@ -155,9 +242,7 @@ class AISStreamClient:
                         if not isinstance(envelope, dict):
                             continue
 
-                        report, static, err = parse_aisstream_envelope(
-                            envelope
-                        )
+                        report, static, err = parse_aisstream_envelope(envelope)
 
                         if err:
                             upstream_error = err
@@ -211,6 +296,10 @@ class AISStreamClient:
                 break
 
             except Exception as exc:
+                exc_text = str(exc).lower()
+                if "429" in exc_text or "handshake" in exc_text or "timeout" in exc_text:
+                    rate_limited_or_timeout = True
+
                 logger.warning(
                     "AISstream connection failed (%s): %s",
                     type(exc).__name__,
@@ -232,19 +321,19 @@ class AISStreamClient:
             if self._stop_event.is_set():
                 break
 
-            # A requested subscription refresh should reconnect immediately.
             if resubscribe:
                 continue
 
-            # Reset backoff only after a stable connection.
-            if connected_at is not None:
-                uptime = (
-                    asyncio.get_running_loop().time() - connected_at
-                )
+            if connected_at is not None and not rate_limited_or_timeout:
+                uptime = asyncio.get_running_loop().time() - connected_at
                 if uptime >= 60:
-                    backoff = 2.0
+                    backoff = base_backoff
 
-            delay = backoff
+            if rate_limited_or_timeout:
+                backoff = max(backoff, 20.0)
+
+            jitter = random.uniform(0.5, 2.5)
+            delay = min(backoff + jitter, max_backoff)
             backoff = min(backoff * 2.0, max_backoff)
 
             if upstream_error:
