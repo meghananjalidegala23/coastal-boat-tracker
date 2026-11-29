@@ -1,3 +1,63 @@
+from __future__ import annotations
+
+import asyncio
+import json
+import logging
+from datetime import datetime, timezone
+from typing import Any, Optional
+
+import websockets
+
+from .config import Settings
+from .models import StreamStatus
+from .parser import parse_aisstream_envelope
+from .store import VesselStore
+
+logger = logging.getLogger(__name__)
+
+
+class AISStreamClient:
+    def __init__(self, settings: Settings, store: VesselStore) -> None:
+        self._settings = settings
+        self._store = store
+        self._stop_event = asyncio.Event()
+        self._resubscribe_event = asyncio.Event()
+        self._task: Optional[asyncio.Task[None]] = None
+
+    async def start(self) -> None:
+        if self._task is not None and not self._task.done():
+            return
+        self._stop_event.clear()
+        self._task = asyncio.create_task(self._run_loop(), name="aisstream-client")
+
+    async def stop(self) -> None:
+        self._stop_event.set()
+        if self._task is not None:
+            self._task.cancel()
+            try:
+                await self._task
+            except asyncio.CancelledError:
+                pass
+            self._task = None
+
+    def request_resubscribe(self) -> None:
+        self._resubscribe_event.set()
+
+    def _build_subscription_payload(self) -> dict[str, Any]:
+        bounding_boxes = self._store.get_bounding_boxes()
+        if not bounding_boxes:
+            bounding_boxes = [[[-90.0, -180.0], [90.0, 180.0]]]
+
+        return {
+            "APIKey": self._settings.aisstream_api_key,
+            "BoundingBoxes": bounding_boxes,
+            "FilterMessageTypes": [
+                "PositionReport",
+                "ShipStaticData",
+                "StandardClassBPositionReport",
+                "ExtendedClassBPositionReport",
+            ],
+        }
 
     async def _run_loop(self) -> None:
         backoff = 2.0
