@@ -1,17 +1,17 @@
 /**
- * Coastal Boat Tracker - Real-Time Google Maps & AIS Dashboard
+ * Coastal Boat Tracker - Real-Time Leaflet + OpenStreetMap & AIS Dashboard
  * No fake counts, no synthetic vessels.
  */
 
-// If deploying frontend separately (e.g. Vercel), set window.COASTAL_API_BASE before app.js loads
 const API_BASE = (window.COASTAL_API_BASE || "").replace(/\/$/, "");
+const LEAFLET_CSS_URL = "https://unpkg.com/leaflet@1.9.4/dist/leaflet.css";
+const LEAFLET_JS_URL = "https://unpkg.com/leaflet@1.9.4/dist/leaflet.js";
+const OSM_TILE_URL = "https://{s}.tile.openstreetmap.org/{z}/{x}/{y}.png";
+const OSM_ATTRIBUTION = "&copy; OpenStreetMap contributors";
 
 const state = {
   config: null,
   map: null,
-  geocoder: null,
-  infoWindow: null,
-  autocomplete: null,
   areaName: "Visakhapatnam Coast, India",
   boundaryMode: "auto", // auto | circle | bbox | polygon
   boundary: null,
@@ -70,15 +70,18 @@ function escapeHtml(value) {
 }
 
 function showLoading(text) {
+  if (!dom.mapLoading || !dom.mapLoadingText) return;
   dom.mapLoadingText.textContent = text;
   dom.mapLoading.classList.remove("hidden");
 }
 
 function hideLoading() {
+  if (!dom.mapLoading) return;
   dom.mapLoading.classList.add("hidden");
 }
 
 function showMapAlert(message) {
+  if (!dom.mapAlert || !dom.mapAlertText) return;
   if (!message) {
     dom.mapAlert.classList.add("hidden");
     return;
@@ -106,107 +109,118 @@ async function bootstrap() {
 
   try {
     const res = await fetch(`${API_BASE}/api/config`);
-    if (!res.ok) throw new Error(`HTTP ${res.status}`);
-    state.config = await res.json();
-    state.areaName = state.config.defaultArea.name;
-    state.boundary = state.config.defaultArea.boundary;
-    updateAreaLabels();
-    sendSubscription();
+    if (res.ok) {
+      state.config = await res.json();
+      if (state.config?.defaultArea?.name) {
+        state.areaName = state.config.defaultArea.name;
+      }
+      if (state.config?.defaultArea?.boundary) {
+        state.boundary = state.config.defaultArea.boundary;
+      }
+    }
+  } catch (err) {
+    console.warn("Config fetch failed, using defaults:", err);
+  }
 
-    if (!state.config.googleMapsConfigured) {
-      showMapAlert(
-        "Google Maps API key is not configured on the backend (GOOGLE_MAPS_BROWSER_KEY). Add your key in .env to enable the interactive map and coastal search."
-      );
+  if (!state.boundary) {
+    state.boundary = {
+      type: "bbox",
+      south: 17.4,
+      west: 83.0,
+      north: 17.9,
+      east: 83.6,
+    };
+  }
+
+  updateAreaLabels();
+  sendSubscription();
+  await loadLeafletAssets();
+  initMap();
+}
+
+function loadLeafletAssets() {
+  return new Promise((resolve, reject) => {
+    if (window.L) {
+      resolve();
       return;
     }
 
-    loadGoogleMapsScript(state.config.googleMapsApiKey);
-  } catch (err) {
-    showMapAlert("Unable to reach backend configuration endpoint (/api/config).");
-    console.error("Config fetch failed:", err);
-  }
-}
+    showLoading("Loading OpenStreetMap (Leaflet)…");
 
-function loadGoogleMapsScript(apiKey) {
-  showLoading("Loading Google Maps…");
-  window.gm_authFailure = () => {
-    hideLoading();
-    showMapAlert(
-      "Google Maps authentication failed. Verify GOOGLE_MAPS_BROWSER_KEY, billing, and HTTP referrer restrictions."
-    );
-  };
-  window.__initCoastalMap = initMap;
+    if (!document.querySelector(`link[href="${LEAFLET_CSS_URL}"]`)) {
+      const link = document.createElement("link");
+      link.rel = "stylesheet";
+      link.href = LEAFLET_CSS_URL;
+      document.head.appendChild(link);
+    }
 
-  const script = document.createElement("script");
-  script.src = `https://maps.googleapis.com/maps/api/js?key=${encodeURIComponent(
-    apiKey
-  )}&libraries=places,geometry&callback=__initCoastalMap`;
-  script.async = true;
-  script.defer = true;
-  script.onerror = () => {
-    hideLoading();
-    showMapAlert("Failed to load Google Maps JavaScript API script.");
-  };
-  document.head.appendChild(script);
+    const existingScript = document.querySelector(`script[src="${LEAFLET_JS_URL}"]`);
+    if (existingScript) {
+      existingScript.addEventListener("load", () => resolve(), { once: true });
+      existingScript.addEventListener("error", () => reject(new Error("Leaflet load error")), {
+        once: true,
+      });
+      return;
+    }
+
+    const script = document.createElement("script");
+    script.src = LEAFLET_JS_URL;
+    script.async = true;
+    script.defer = true;
+    script.onload = () => resolve();
+    script.onerror = () => {
+      hideLoading();
+      showMapAlert("Failed to load Leaflet map library.");
+      reject(new Error("Leaflet script failed to load"));
+    };
+    document.head.appendChild(script);
+  });
 }
 
 function initMap() {
   hideLoading();
-  const def = state.config.defaultArea;
-  state.map = new google.maps.Map(document.getElementById("map"), {
-    center: def.center,
-    zoom: def.zoom,
-    mapTypeId: "roadmap",
-    mapTypeControl: true,
-    streetViewControl: false,
-    fullscreenControl: true,
-    gestureHandling: "greedy",
+  if (!window.L) return;
+
+  const defCenter = state.config?.defaultArea?.center || { lat: 17.6868, lng: 83.2185 };
+  const defZoom = state.config?.defaultArea?.zoom || 10;
+
+  state.map = L.map("map", {
+    center: [defCenter.lat, defCenter.lng],
+    zoom: defZoom,
   });
 
-  state.geocoder = new google.maps.Geocoder();
-  state.infoWindow = new google.maps.InfoWindow();
+  L.tileLayer(OSM_TILE_URL, {
+    maxZoom: 19,
+    attribution: OSM_ATTRIBUTION,
+  }).addTo(state.map);
 
-  // Google Places Autocomplete on top search bar
-  if (google.maps.places && google.maps.places.Autocomplete) {
-    state.autocomplete = new google.maps.places.Autocomplete(dom.searchInput, {
-      fields: ["name", "formatted_address", "geometry"],
-    });
-    state.autocomplete.addListener("place_changed", () => {
-      const place = state.autocomplete.getPlace();
-      if (place && place.geometry) {
-        applyGeocodedPlace(
-          place.formatted_address || place.name || dom.searchInput.value.trim(),
-          place.geometry
-        );
-      }
-    });
-  }
-
-  // Click listener for custom polygon drawing
-  state.map.addListener("click", (ev) => {
+  state.map.on("click", (ev) => {
     if (state.boundaryMode !== "polygon") return;
-    addPolygonPoint(ev.latLng);
+    addPolygonPoint(ev.latlng);
   });
 
-  // Render initial boundary & any vessels already received over WebSocket
   renderBoundaryShape();
   syncVesselMarkers();
 }
 
 function bindUiEvents() {
-  dom.searchForm.addEventListener("submit", (ev) => {
-    ev.preventDefault();
-    const query = dom.searchInput.value.trim();
-    if (!query) return;
-    geocodeCoastalArea(query);
-  });
+  if (dom.searchForm) {
+    dom.searchForm.addEventListener("submit", (ev) => {
+      ev.preventDefault();
+      const query = dom.searchInput.value.trim();
+      if (!query) return;
+      geocodeCoastalArea(query);
+    });
+  }
 
   document.querySelectorAll(".chip[data-query]").forEach((chip) => {
     chip.addEventListener("click", () => {
       document.querySelectorAll(".chip").forEach((c) => c.classList.remove("active"));
       chip.classList.add("active");
       const query = chip.getAttribute("data-query");
-      dom.searchInput.value = chip.textContent.trim();
+      if (dom.searchInput) {
+        dom.searchInput.value = chip.textContent.trim();
+      }
       geocodeCoastalArea(query);
     });
   });
@@ -218,96 +232,123 @@ function bindUiEvents() {
     });
   });
 
-  dom.radiusSlider.addEventListener("input", () => {
-    const km = Number(dom.radiusSlider.value);
-    dom.radiusValue.textContent = `${km} km`;
-    if (state.boundary && state.boundary.type === "circle") {
-      state.boundary.radius_km = km;
-      if (state.overlayShape && state.overlayShape.setRadius) {
-        state.overlayShape.setRadius(km * 1000);
+  if (dom.radiusSlider) {
+    dom.radiusSlider.addEventListener("input", () => {
+      const km = Number(dom.radiusSlider.value);
+      if (dom.radiusValue) {
+        dom.radiusValue.textContent = `${km} km`;
       }
-      updateAreaLabels();
-      sendSubscription();
-    }
-  });
-
-  dom.fitViewBtn.addEventListener("click", () => {
-    if (!state.map) return;
-    const bounds = state.map.getBounds();
-    if (!bounds) return;
-    const ne = bounds.getNorthEast();
-    const sw = bounds.getSouthWest();
-    state.boundary = {
-      type: "bbox",
-      south: Number(sw.lat().toFixed(5)),
-      west: Number(sw.lng().toFixed(5)),
-      north: Number(ne.lat().toFixed(5)),
-      east: Number(ne.lng().toFixed(5)),
-    };
-    renderBoundaryShape();
-    updateAreaLabels();
-    sendSubscription();
-  });
-
-  dom.finishPolygonBtn.addEventListener("click", () => {
-    if (state.polygonDraftPoints.length < 3) return;
-    state.boundary = {
-      type: "polygon",
-      coordinates: state.polygonDraftPoints.map((pt) => [
-        Number(pt.lat.toFixed(5)),
-        Number(pt.lng.toFixed(5)),
-      ]),
-    };
-    clearPolygonDraft();
-    renderBoundaryShape();
-    updateAreaLabels();
-    sendSubscription();
-  });
-
-  dom.clearPolygonBtn.addEventListener("click", () => {
-    clearPolygonDraft();
-    if (state.overlayShape) {
-      state.overlayShape.setMap(null);
-      state.overlayShape = null;
-    }
-    dom.polygonHint.textContent = "Click map to add coastal boundary points (min 3).";
-  });
-}
-
-function geocodeCoastalArea(query) {
-  if (!state.geocoder) {
-    showMapAlert("Google Maps Geocoder is not ready yet. Check Google Maps API key configuration.");
-    return;
+      if (state.boundary && state.boundary.type === "circle") {
+        state.boundary.radius_km = km;
+        if (state.overlayShape && typeof state.overlayShape.setRadius === "function") {
+          state.overlayShape.setRadius(km * 1000);
+        }
+        updateAreaLabels();
+        sendSubscription();
+      }
+    });
   }
 
-  showLoading(`Searching "${query}"…`);
-  state.geocoder.geocode({ address: query }, (results, status) => {
-    hideLoading();
-    if (status !== "OK" || !results || !results.length) {
-      showMapAlert(`Could not locate "${query}" (${status}). Try adding state or country name.`);
-      return;
-    }
-    showMapAlert("");
-    const top = results[0];
-    applyGeocodedPlace(top.formatted_address || query, top.geometry);
-  });
+  if (dom.fitViewBtn) {
+    dom.fitViewBtn.addEventListener("click", () => {
+      if (!state.map) return;
+      const bounds = state.map.getBounds();
+      if (!bounds) return;
+      state.boundary = {
+        type: "bbox",
+        south: Number(bounds.getSouth().toFixed(5)),
+        west: Number(bounds.getWest().toFixed(5)),
+        north: Number(bounds.getNorth().toFixed(5)),
+        east: Number(bounds.getEast().toFixed(5)),
+      };
+      renderBoundaryShape();
+      updateAreaLabels();
+      sendSubscription();
+    });
+  }
+
+  if (dom.finishPolygonBtn) {
+    dom.finishPolygonBtn.addEventListener("click", () => {
+      if (state.polygonDraftPoints.length < 3) return;
+      state.boundary = {
+        type: "polygon",
+        coordinates: state.polygonDraftPoints.map((pt) => [
+          Number(pt.lat.toFixed(5)),
+          Number(pt.lng.toFixed(5)),
+        ]),
+      };
+      clearPolygonDraft();
+      renderBoundaryShape();
+      updateAreaLabels();
+      sendSubscription();
+    });
+  }
+
+  if (dom.clearPolygonBtn) {
+    dom.clearPolygonBtn.addEventListener("click", () => {
+      clearPolygonDraft();
+      removeOverlayShape();
+      if (dom.polygonHint) {
+        dom.polygonHint.textContent = "Click map to add coastal boundary points (min 3).";
+      }
+    });
+  }
 }
 
-function applyGeocodedPlace(displayName, geometry) {
+async function geocodeCoastalArea(query) {
+  showLoading(`Searching "${query}"…`);
+  try {
+    const url = `https://nominatim.openstreetmap.org/search?format=json&limit=1&q=${encodeURIComponent(
+      query
+    )}`;
+    const res = await fetch(url, {
+      headers: { Accept: "application/json" },
+    });
+    hideLoading();
+    if (!res.ok) {
+      showMapAlert(`Could not search "${query}" (HTTP ${res.status}).`);
+      return;
+    }
+    const results = await res.json();
+    if (!Array.isArray(results) || !results.length) {
+      showMapAlert(`Could not locate "${query}". Try adding state or country name.`);
+      return;
+    }
+
+    showMapAlert("");
+    const top = results[0];
+    const lat = Number(top.lat);
+    const lng = Number(top.lon);
+    let leafletBounds = null;
+
+    if (Array.isArray(top.boundingbox) && top.boundingbox.length === 4) {
+      const s = Number(top.boundingbox[0]);
+      const n = Number(top.boundingbox[1]);
+      const w = Number(top.boundingbox[2]);
+      const e = Number(top.boundingbox[3]);
+      if ([s, n, w, e].every((v) => !Number.isNaN(v))) {
+        leafletBounds = L.latLngBounds([s, w], [n, e]);
+      }
+    }
+
+    applyGeocodedLocation(top.display_name || query, lat, lng, leafletBounds);
+  } catch (err) {
+    hideLoading();
+    showMapAlert(`Area search failed for "${query}".`);
+    console.error("Geocoding failed:", err);
+  }
+}
+
+function applyGeocodedLocation(displayName, lat, lng, leafletBounds) {
   state.areaName = displayName;
-  const loc = geometry.location;
-  const viewport = geometry.viewport;
 
   let bbox;
-  if (viewport) {
-    const ne = viewport.getNorthEast();
-    const sw = viewport.getSouthWest();
-    let south = sw.lat();
-    let west = sw.lng();
-    let north = ne.lat();
-    let east = ne.lng();
+  if (leafletBounds && leafletBounds.isValid()) {
+    let south = leafletBounds.getSouth();
+    let west = leafletBounds.getWest();
+    let north = leafletBounds.getNorth();
+    let east = leafletBounds.getEast();
 
-    // Expand narrow town/beach viewports so adjacent offshore waters are covered
     const minSpan = 0.14;
     if (north - south < minSpan) {
       const pad = (minSpan - (north - south)) / 2;
@@ -328,8 +369,6 @@ function applyGeocodedPlace(displayName, geometry) {
       east: Number(east.toFixed(5)),
     };
   } else {
-    const lat = loc.lat();
-    const lng = loc.lng();
     bbox = {
       type: "bbox",
       south: Number(Math.max(-90, lat - 0.12).toFixed(5)),
@@ -339,13 +378,12 @@ function applyGeocodedPlace(displayName, geometry) {
     };
   }
 
-  // Respect Circle mode if user explicitly chose radius, otherwise switch to geocoded bounds
-  if (state.boundaryMode === "circle" && loc) {
+  if (state.boundaryMode === "circle" && !Number.isNaN(lat) && !Number.isNaN(lng)) {
     state.boundary = {
       type: "circle",
-      center_lat: Number(loc.lat().toFixed(5)),
-      center_lon: Number(loc.lng().toFixed(5)),
-      radius_km: Number(dom.radiusSlider.value),
+      center_lat: Number(lat.toFixed(5)),
+      center_lon: Number(lng.toFixed(5)),
+      radius_km: Number(dom.radiusSlider?.value || 25),
     };
   } else {
     state.boundaryMode = "auto";
@@ -355,11 +393,10 @@ function applyGeocodedPlace(displayName, geometry) {
   }
 
   if (state.map) {
-    if (viewport) {
-      state.map.fitBounds(viewport);
-    } else if (loc) {
-      state.map.setCenter(loc);
-      state.map.setZoom(11);
+    if (leafletBounds && leafletBounds.isValid()) {
+      state.map.fitBounds(leafletBounds.pad(0.15));
+    } else if (!Number.isNaN(lat) && !Number.isNaN(lng)) {
+      state.map.setView([lat, lng], 11);
     }
     renderBoundaryShape();
   }
@@ -375,9 +412,9 @@ function setActiveModeButton(mode) {
 }
 
 function toggleModeSubcontrols(mode) {
-  dom.circleControls.classList.toggle("hidden", mode !== "circle");
-  dom.bboxControls.classList.toggle("hidden", mode !== "bbox");
-  dom.polygonControls.classList.toggle("hidden", mode !== "polygon");
+  if (dom.circleControls) dom.circleControls.classList.toggle("hidden", mode !== "circle");
+  if (dom.bboxControls) dom.bboxControls.classList.toggle("hidden", mode !== "bbox");
+  if (dom.polygonControls) dom.polygonControls.classList.toggle("hidden", mode !== "polygon");
 }
 
 function switchBoundaryMode(mode) {
@@ -390,11 +427,11 @@ function switchBoundaryMode(mode) {
   const center = state.map.getCenter();
 
   if (mode === "circle" && center) {
-    const km = Number(dom.radiusSlider.value);
+    const km = Number(dom.radiusSlider?.value || 25);
     state.boundary = {
       type: "circle",
-      center_lat: Number(center.lat().toFixed(5)),
-      center_lon: Number(center.lng().toFixed(5)),
+      center_lat: Number(center.lat.toFixed(5)),
+      center_lon: Number(center.lng.toFixed(5)),
       radius_km: km,
     };
     renderBoundaryShape();
@@ -403,185 +440,116 @@ function switchBoundaryMode(mode) {
   } else if (mode === "bbox" || mode === "auto") {
     const bounds = state.map.getBounds();
     if (bounds) {
-      const ne = bounds.getNorthEast();
-      const sw = bounds.getSouthWest();
       state.boundary = {
         type: "bbox",
-        south: Number(sw.lat().toFixed(5)),
-        west: Number(sw.lng().toFixed(5)),
-        north: Number(ne.lat().toFixed(5)),
-        east: Number(ne.lng().toFixed(5)),
+        south: Number(bounds.getSouth().toFixed(5)),
+        west: Number(bounds.getWest().toFixed(5)),
+        north: Number(bounds.getNorth().toFixed(5)),
+        east: Number(bounds.getEast().toFixed(5)),
       };
       renderBoundaryShape();
       updateAreaLabels();
       sendSubscription();
     }
   } else if (mode === "polygon") {
-    if (state.overlayShape) {
-      state.overlayShape.setMap(null);
-      state.overlayShape = null;
+    removeOverlayShape();
+    if (dom.polygonHint) {
+      dom.polygonHint.textContent = "Click map to add coastal boundary points (min 3).";
     }
-    dom.polygonHint.textContent = "Click map to add coastal boundary points (min 3).";
   }
 }
 
 function addPolygonPoint(latLng) {
-  const pt = { lat: latLng.lat(), lng: latLng.lng() };
+  if (!state.map || !window.L) return;
+  const pt = { lat: latLng.lat, lng: latLng.lng };
   state.polygonDraftPoints.push(pt);
 
-  const marker = new google.maps.Marker({
-    position: pt,
-    map: state.map,
-    icon: {
-      path: google.maps.SymbolPath.CIRCLE,
-      scale: 5,
-      fillColor: "#0ea5e9",
-      fillOpacity: 1,
-      strokeColor: "#0b2545",
-      strokeWeight: 2,
-    },
-  });
+  const marker = L.circleMarker([pt.lat, pt.lng], {
+    radius: 5,
+    color: "#0b2545",
+    weight: 2,
+    fillColor: "#0ea5e9",
+    fillOpacity: 1,
+  }).addTo(state.map);
   state.polygonDraftMarkers.push(marker);
 
+  const latLngs = state.polygonDraftPoints.map((p) => [p.lat, p.lng]);
   if (state.polygonDraftLine) {
-    state.polygonDraftLine.setPath(state.polygonDraftPoints);
+    state.polygonDraftLine.setLatLngs(latLngs);
   } else {
-    state.polygonDraftLine = new google.maps.Polyline({
-      path: state.polygonDraftPoints,
-      map: state.map,
-      strokeColor: "#0369a1",
-      strokeWeight: 2.5,
-    });
+    state.polygonDraftLine = L.polyline(latLngs, {
+      color: "#0369a1",
+      weight: 2.5,
+    }).addTo(state.map);
   }
 
   const count = state.polygonDraftPoints.length;
-  dom.finishPolygonBtn.disabled = count < 3;
-  dom.polygonHint.textContent =
-    count < 3
-      ? `${count}/3 points placed — click map to add more.`
-      : `${count} points placed — click "Apply Polygon" to count vessels inside.`;
+  if (dom.finishPolygonBtn) dom.finishPolygonBtn.disabled = count < 3;
+  if (dom.polygonHint) {
+    dom.polygonHint.textContent =
+      count < 3
+        ? `${count}/3 points placed — click map to add more.`
+        : `${count} points placed — click "Apply Polygon" to count vessels inside.`;
+  }
 }
 
 function clearPolygonDraft() {
   state.polygonDraftPoints = [];
-  state.polygonDraftMarkers.forEach((m) => m.setMap(null));
-  state.polygonDraftMarkers = [];
-  if (state.polygonDraftLine) {
-    state.polygonDraftLine.setMap(null);
-    state.polygonDraftLine = null;
+  if (state.map) {
+    state.polygonDraftMarkers.forEach((m) => state.map.removeLayer(m));
+    if (state.polygonDraftLine) {
+      state.map.removeLayer(state.polygonDraftLine);
+    }
   }
-  dom.finishPolygonBtn.disabled = true;
+  state.polygonDraftMarkers = [];
+  state.polygonDraftLine = null;
+  if (dom.finishPolygonBtn) dom.finishPolygonBtn.disabled = true;
+}
+
+function removeOverlayShape() {
+  if (state.map && state.overlayShape) {
+    state.map.removeLayer(state.overlayShape);
+  }
+  state.overlayShape = null;
 }
 
 function renderBoundaryShape() {
-  if (!state.map || !state.boundary) return;
-  if (state.overlayShape) {
-    state.overlayShape.setMap(null);
-    state.overlayShape = null;
-  }
+  if (!state.map || !state.boundary || !window.L) return;
+  removeOverlayShape();
 
   const sharedStyle = {
-    strokeColor: "#0369a1",
-    strokeOpacity: 0.9,
-    strokeWeight: 2,
+    color: "#0369a1",
+    opacity: 0.9,
+    weight: 2,
     fillColor: "#0ea5e9",
     fillOpacity: 0.12,
-    map: state.map,
   };
 
   if (state.boundary.type === "bbox") {
-    const editable = state.boundaryMode === "bbox";
-    const rect = new google.maps.Rectangle({
-      ...sharedStyle,
-      editable,
-      draggable: editable,
-      bounds: {
-        south: state.boundary.south,
-        west: state.boundary.west,
-        north: state.boundary.north,
-        east: state.boundary.east,
-      },
-    });
-    if (editable) {
-      let timer = null;
-      rect.addListener("bounds_changed", () => {
-        clearTimeout(timer);
-        timer = setTimeout(() => {
-          const b = rect.getBounds();
-          if (!b) return;
-          state.boundary = {
-            type: "bbox",
-            south: Number(b.getSouthWest().lat().toFixed(5)),
-            west: Number(b.getSouthWest().lng().toFixed(5)),
-            north: Number(b.getNorthEast().lat().toFixed(5)),
-            east: Number(b.getNorthEast().lng().toFixed(5)),
-          };
-          updateAreaLabels();
-          sendSubscription();
-        }, 350);
-      });
-    }
-    state.overlayShape = rect;
+    const bounds = [
+      [state.boundary.south, state.boundary.west],
+      [state.boundary.north, state.boundary.east],
+    ];
+    state.overlayShape = L.rectangle(bounds, sharedStyle).addTo(state.map);
   } else if (state.boundary.type === "circle") {
-    const circle = new google.maps.Circle({
-      ...sharedStyle,
-      editable: true,
-      draggable: true,
-      center: {
-        lat: state.boundary.center_lat,
-        lng: state.boundary.center_lon,
-      },
-      radius: state.boundary.radius_km * 1000,
-    });
-    let timer = null;
-    const syncCircle = () => {
-      clearTimeout(timer);
-      timer = setTimeout(() => {
-        const c = circle.getCenter();
-        const km = Math.max(1, Math.min(200, Math.round(circle.getRadius() / 1000)));
-        dom.radiusSlider.value = String(Math.min(100, km));
-        dom.radiusValue.textContent = `${km} km`;
-        state.boundary = {
-          type: "circle",
-          center_lat: Number(c.lat().toFixed(5)),
-          center_lon: Number(c.lng().toFixed(5)),
-          radius_km: km,
-        };
-        updateAreaLabels();
-        sendSubscription();
-      }, 350);
-    };
-    circle.addListener("radius_changed", syncCircle);
-    circle.addListener("center_changed", syncCircle);
-    state.overlayShape = circle;
+    state.overlayShape = L.circle(
+      [state.boundary.center_lat, state.boundary.center_lon],
+      {
+        ...sharedStyle,
+        radius: state.boundary.radius_km * 1000,
+      }
+    ).addTo(state.map);
   } else if (state.boundary.type === "polygon") {
-    const polygon = new google.maps.Polygon({
-      ...sharedStyle,
-      editable: true,
-      paths: state.boundary.coordinates.map(([lat, lng]) => ({ lat, lng })),
-    });
-    const path = polygon.getPath();
-    const syncPoly = () => {
-      const coords = [];
-      for (let i = 0; i < path.getLength(); i += 1) {
-        const pt = path.getAt(i);
-        coords.push([Number(pt.lat().toFixed(5)), Number(pt.lng().toFixed(5))]);
-      }
-      if (coords.length >= 3) {
-        state.boundary = { type: "polygon", coordinates: coords };
-        updateAreaLabels();
-        sendSubscription();
-      }
-    };
-    path.addListener("set_at", syncPoly);
-    path.addListener("insert_at", syncPoly);
-    path.addListener("remove_at", syncPoly);
-    state.overlayShape = polygon;
+    const latLngs = state.boundary.coordinates.map(([lat, lng]) => [lat, lng]);
+    state.overlayShape = L.polygon(latLngs, sharedStyle).addTo(state.map);
   }
 }
 
 function updateAreaLabels() {
-  dom.selectedAreaName.textContent = state.areaName;
+  if (dom.selectedAreaName) {
+    dom.selectedAreaName.textContent = state.areaName;
+  }
+  if (!dom.boundarySummary) return;
   if (!state.boundary) {
     dom.boundarySummary.textContent = "—";
     return;
@@ -607,7 +575,7 @@ function connectWebSocket() {
 
   ws.onopen = () => {
     state.wsReconnectDelay = 1500;
-    dom.wsIndicator.textContent = "Live WS";
+    if (dom.wsIndicator) dom.wsIndicator.textContent = "Live WS";
     sendSubscription();
   };
 
@@ -623,7 +591,7 @@ function connectWebSocket() {
   };
 
   ws.onclose = () => {
-    dom.wsIndicator.textContent = "Reconnecting…";
+    if (dom.wsIndicator) dom.wsIndicator.textContent = "Reconnecting…";
     setTimeout(connectWebSocket, state.wsReconnectDelay);
     state.wsReconnectDelay = Math.min(state.wsReconnectDelay * 1.5, 15000);
   };
@@ -644,7 +612,6 @@ function sendSubscription() {
       })
     );
   } else {
-    // Immediate REST fallback while WebSocket is connecting
     fetch(`${API_BASE}/api/vessels/query`, {
       method: "POST",
       headers: { "Content-Type": "application/json" },
@@ -666,47 +633,48 @@ function applySnapshot(snapshot) {
   state.vessels = snapshot.vessels || [];
   const status = snapshot.stream_status || {};
 
-  // Update header stream status pill
-  dom.streamBadge.classList.remove("status-live", "status-connecting", "status-unavailable");
-  if (status.state === "live" && status.available) {
-    dom.streamBadge.classList.add("status-live");
-    dom.streamBadgeText.textContent = "AIS Live";
-  } else if (status.state === "connecting" || status.state === "reconnecting") {
-    dom.streamBadge.classList.add("status-connecting");
-    dom.streamBadgeText.textContent =
-      status.state === "reconnecting" ? "Reconnecting…" : "Connecting…";
-  } else {
-    dom.streamBadge.classList.add("status-unavailable");
-    dom.streamBadgeText.textContent = "Data Unavailable";
+  if (dom.streamBadge && dom.streamBadgeText) {
+    dom.streamBadge.classList.remove("status-live", "status-connecting", "status-unavailable");
+    if (status.state === "live" && status.available) {
+      dom.streamBadge.classList.add("status-live");
+      dom.streamBadgeText.textContent = "AIS Live";
+    } else if (status.state === "connecting" || status.state === "reconnecting") {
+      dom.streamBadge.classList.add("status-connecting");
+      dom.streamBadgeText.textContent =
+        status.state === "reconnecting" ? "Reconnecting…" : "Connecting…";
+    } else {
+      dom.streamBadge.classList.add("status-unavailable");
+      dom.streamBadgeText.textContent = "Data Unavailable";
+    }
   }
 
-  // Never show fake counts when AIS live stream is unavailable
   if (status.available) {
-    dom.countLiveBox.classList.remove("hidden");
-    dom.countUnavailableBox.classList.add("hidden");
-    dom.detectedCount.textContent = String(snapshot.detected_count);
-    if (state.config?.googleMapsConfigured) {
-      showMapAlert("");
-    }
+    dom.countLiveBox?.classList.remove("hidden");
+    dom.countUnavailableBox?.classList.add("hidden");
+    if (dom.detectedCount) dom.detectedCount.textContent = String(snapshot.detected_count);
+    showMapAlert("");
   } else {
-    dom.countLiveBox.classList.add("hidden");
-    dom.countUnavailableBox.classList.remove("hidden");
-    dom.unavailableReason.textContent =
-      status.message || "Live vessel data unavailable.";
-    if (state.config?.googleMapsConfigured) {
-      showMapAlert(status.message || "Live vessel data unavailable.");
+    dom.countLiveBox?.classList.add("hidden");
+    dom.countUnavailableBox?.classList.remove("hidden");
+    if (dom.unavailableReason) {
+      dom.unavailableReason.textContent = status.message || "Live vessel data unavailable.";
     }
+    showMapAlert(status.message || "Live vessel data unavailable.");
   }
 
-  dom.selectedAreaName.textContent = snapshot.area_name || state.areaName;
-  dom.validReportsCount.textContent = `${snapshot.detected_count} in area / ${snapshot.valid_position_reports_total} active`;
-  dom.lastUpdatedTime.textContent = formatUtcAndLocal(snapshot.last_updated_utc);
-  dom.vesselListBadge.textContent = String(state.vessels.length);
+  if (dom.selectedAreaName) dom.selectedAreaName.textContent = snapshot.area_name || state.areaName;
+  if (dom.validReportsCount) {
+    dom.validReportsCount.textContent = `${snapshot.detected_count} in area / ${snapshot.valid_position_reports_total} active`;
+  }
+  if (dom.lastUpdatedTime) {
+    dom.lastUpdatedTime.textContent = formatUtcAndLocal(snapshot.last_updated_utc);
+  }
+  if (dom.vesselListBadge) dom.vesselListBadge.textContent = String(state.vessels.length);
 
-  if (snapshot.data_source) {
+  if (snapshot.data_source && dom.dataSourceText) {
     dom.dataSourceText.innerHTML = `<strong>Source:</strong> ${escapeHtml(snapshot.data_source)}`;
   }
-  if (snapshot.limitations) {
+  if (snapshot.limitations && dom.limitationsText) {
     dom.limitationsText.textContent = snapshot.limitations;
   }
 
@@ -715,6 +683,7 @@ function applySnapshot(snapshot) {
 }
 
 function renderVesselList() {
+  if (!dom.vesselList) return;
   if (!state.vessels.length) {
     const status = state.lastSnapshot?.stream_status;
     const msg =
@@ -759,7 +728,7 @@ function renderVesselList() {
   });
 }
 
-function buildVesselIcon(vessel) {
+function buildVesselDivIcon(vessel) {
   const rotation =
     vessel.true_heading !== null && vessel.true_heading !== undefined
       ? vessel.true_heading
@@ -768,29 +737,29 @@ function buildVesselIcon(vessel) {
       : null;
 
   if (rotation !== null) {
-    return {
-      // Sleek directional vessel arrow pointing north at rotation 0
-      path: "M 0 -10 L 6 8 L 0 4 L -6 8 Z",
-      fillColor: "#0ea5e9",
-      fillOpacity: 0.95,
-      strokeColor: "#061325",
-      strokeWeight: 1.4,
-      scale: 1.25,
-      rotation,
-    };
+    return L.divIcon({
+      className: "vessel-marker-icon",
+      iconSize: [20, 20],
+      iconAnchor: [10, 10],
+      html: `<div style="transform: rotate(${Number(
+        rotation
+      )}deg); width: 20px; height: 20px; display: flex; align-items: center; justify-content: center;">
+        <svg width="16" height="16" viewBox="0 0 20 20" aria-hidden="true">
+          <polygon points="10,1 16,17 10,13 4,17" fill="#0ea5e9" stroke="#061325" stroke-width="1.4" />
+        </svg>
+      </div>`,
+    });
   }
 
-  return {
-    path: google.maps.SymbolPath.CIRCLE,
-    fillColor: "#1d70b8",
-    fillOpacity: 0.9,
-    strokeColor: "#ffffff",
-    strokeWeight: 1.5,
-    scale: 6,
-  };
+  return L.divIcon({
+    className: "vessel-marker-icon",
+    iconSize: [14, 14],
+    iconAnchor: [7, 7],
+    html: `<div style="width: 12px; height: 12px; border-radius: 9999px; background: #1d70b8; border: 2px solid #ffffff; box-shadow: 0 0 4px rgba(0,0,0,0.4);"></div>`,
+  });
 }
 
-function buildInfoWindowHtml(vessel) {
+function buildPopupHtml(vessel) {
   const name = vessel.ship_name ? escapeHtml(vessel.ship_name) : "Name not reported";
   const sog =
     vessel.sog !== null && vessel.sog !== undefined ? `${vessel.sog} knots` : "Not reported";
@@ -816,67 +785,54 @@ function buildInfoWindowHtml(vessel) {
 }
 
 function syncVesselMarkers() {
-  if (!state.map) return;
+  if (!state.map || !window.L) return;
 
   const activeSet = new Set(state.vessels.map((v) => v.mmsi));
 
-  // Remove markers no longer inside boundary / expired
   for (const [mmsi, marker] of state.markersByMmsi.entries()) {
     if (!activeSet.has(mmsi)) {
-      marker.setMap(null);
+      state.map.removeLayer(marker);
       state.markersByMmsi.delete(mmsi);
-      if (state.activeMmsi === mmsi && state.infoWindow) {
-        state.infoWindow.close();
+      if (state.activeMmsi === mmsi) {
         state.activeMmsi = null;
       }
     }
   }
 
-  // Add or update active vessel markers in-place
   for (const vessel of state.vessels) {
-    const pos = { lat: vessel.latitude, lng: vessel.longitude };
-    const icon = buildVesselIcon(vessel);
+    const latLng = [vessel.latitude, vessel.longitude];
+    const icon = buildVesselDivIcon(vessel);
     let marker = state.markersByMmsi.get(vessel.mmsi);
 
     if (!marker) {
-      marker = new google.maps.Marker({
-        position: pos,
-        map: state.map,
+      marker = L.marker(latLng, {
         icon,
         title: vessel.ship_name || `MMSI ${vessel.mmsi}`,
-      });
-      marker.addListener("click", () => {
+      }).addTo(state.map);
+      marker.bindPopup(buildPopupHtml(vessel));
+      marker.on("click", () => {
         const latest = state.vessels.find((v) => v.mmsi === vessel.mmsi) || vessel;
-        openVesselInfo(latest, marker);
+        state.activeMmsi = latest.mmsi;
+        marker.setPopupContent(buildPopupHtml(latest));
       });
       state.markersByMmsi.set(vessel.mmsi, marker);
     } else {
-      marker.setPosition(pos);
+      marker.setLatLng(latLng);
       marker.setIcon(icon);
-      marker.setTitle(vessel.ship_name || `MMSI ${vessel.mmsi}`);
-      if (state.activeMmsi === vessel.mmsi && state.infoWindow) {
-        state.infoWindow.setContent(buildInfoWindowHtml(vessel));
-      }
+      marker.setPopupContent(buildPopupHtml(vessel));
     }
   }
-}
-
-function openVesselInfo(vessel, marker) {
-  if (!state.infoWindow || !state.map) return;
-  state.activeMmsi = vessel.mmsi;
-  state.infoWindow.setContent(buildInfoWindowHtml(vessel));
-  state.infoWindow.open({ anchor: marker, map: state.map });
 }
 
 function focusVesselOnMap(mmsi) {
   const vessel = state.vessels.find((v) => v.mmsi === mmsi);
   const marker = state.markersByMmsi.get(mmsi);
   if (!vessel || !marker || !state.map) return;
-  state.map.panTo({ lat: vessel.latitude, lng: vessel.longitude });
-  if (state.map.getZoom() < 12) {
-    state.map.setZoom(12);
-  }
-  openVesselInfo(vessel, marker);
+  const targetZoom = Math.max(state.map.getZoom(), 12);
+  state.map.setView([vessel.latitude, vessel.longitude], targetZoom);
+  marker.setPopupContent(buildPopupHtml(vessel));
+  marker.openPopup();
+  state.activeMmsi = vessel.mmsi;
 }
 
 document.addEventListener("DOMContentLoaded", bootstrap);
